@@ -12,7 +12,13 @@ type Telegram struct {
 	preferIP preferIP
 }
 
+// GetAddresses looks up a DC by number. A negative ID selects the same
+// addresses and keeps its sign in the caller's Telegram handshake.
 func (t *Telegram) GetAddresses(dc int) []Addr {
+	if dc < 0 {
+		dc = -dc
+	}
+
 	t.lock.RLock()
 	defer t.lock.RUnlock()
 

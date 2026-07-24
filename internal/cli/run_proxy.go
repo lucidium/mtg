@@ -335,8 +335,10 @@ func runProxy(conf *config.Config, version string) error { //nolint: funlen, cyc
 
 	listener, err := utils.NewListener(conf.BindTo.Get(""), 0, logger.Named("listener"))
 	if err != nil {
+		proxy.Shutdown()
 		return fmt.Errorf("cannot start proxy: %w", err)
 	}
+	defer listener.Close() //nolint: errcheck
 
 	if conf.ProxyProtocolListener.Get(false) {
 		listener = &proxyprotocol.ListenerAdapter{
@@ -346,32 +348,39 @@ func runProxy(conf *config.Config, version string) error { //nolint: funlen, cyc
 		}
 	}
 
-	ctx, cancel := context.WithCancel(utils.RootContext())
-	defer cancel()
+	process := &proxyProcess{
+		proxy:          proxy,
+		legacyListener: listener,
+	}
 
-	// If the accept loop stops for any reason other than shutdown, the process
-	// must not stay alive without accepting connections: stop and report the
-	// error, so a supervisor (systemd, docker) restarts it.
-	serveErr := make(chan error, 1)
+	if conf.WebSocketRelay.Enabled.Get(false) {
+		handler, err := proxy.NewWebSocketRelayHandler(mtglib.WebSocketRelayOptions{
+			Path:           conf.WebSocketRelay.Path,
+			Tokens:         conf.WebSocketRelay.Tokens,
+			MaxConnections: int(conf.WebSocketRelay.GetMaxConnections()),
+			MaxMessageSize: int64(conf.WebSocketRelay.GetMaxMessageSize()),
+		})
+		if err != nil {
+			proxy.Shutdown()
+			return fmt.Errorf("cannot create websocket relay handler: %w", err)
+		}
 
-	go func() {
-		serveErr <- proxy.Serve(listener)
+		webSocketListener, err := net.Listen("tcp", conf.WebSocketRelay.BindTo.Get(""))
+		if err != nil {
+			proxy.Shutdown()
+			return fmt.Errorf("cannot start websocket relay listener: %w", err)
+		}
 
-		cancel()
-	}()
+		process.webSocketListener = webSocketListener
+		process.webSocketHTTPServer = newWebSocketRelayHTTPServer(handler)
+	}
 
-	return waitAndShutdown(ctx, serveErr, func() {
-		listener.Close() //nolint: errcheck
-		proxy.Shutdown()
-	})
+	return process.run(utils.RootContext())
 }
 
-// waitAndShutdown waits for shutdown, stops the proxy and decides whether the
-// accept loop has failed. A Serve that failed on its own puts its error into
-// the channel before calling cancel(), so the error is already there when ctx
-// is done. On an ordinary stop (SIGTERM) Serve is still running; the error it
-// returns because stop() closes the listener is not a failure, otherwise every
-// stop or restart would exit with code 1.
+// waitAndShutdown checks for failures reported before cancellation. It reads
+// the error channel before stop closes the listeners so a normal shutdown
+// does not report errors from those closures.
 func waitAndShutdown(ctx context.Context, serveErr <-chan error, stop func()) error {
 	<-ctx.Done()
 
